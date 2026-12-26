@@ -1,0 +1,217 @@
+* Flyback_60W_Switching_Tran.cir
+* 用途：60W 低压反激（18-32V -> 12V/5A，UCC28C43 + TL431 + PC817）开关级瞬态仿真
+* 用法：改第 1 节的 CASE -> 拖进 LTspice -> Run -> 按文末【看图】加曲线；Ctrl+L 看 .meas
+* 模型全部写在本文件里，不需要任何外部库；器件是行为模型，尖峰和开关损耗只供比较，不等于实测
+* 参数取自《60W低压反激_10步计算与变压器绕制表.md》和 TL431_PC817_TypeII_AC.cir；那两份改了，这里要同步改
+
+* ===================== 1. 选工况（平时只改这一个数） =====================
+* 1 = 18V 满载    2 = 24V 满载    3 = 32V 满载    4 = 32V 10% 负载
+* 5 = 18V 满载软启动              6 = 32V 满载软启动
+* 7 = 32V 满载时输出短路，看逐周期限流和 VDD 跌落打嗝（时间轴缩小 10 倍，约 5 分钟）
+* 8 = 24V 负载阶跃 2.5A -> 5A -> 2.5A
+* 9 = 24V/1A 时主光耦开路，看独立 OVP
+.param CASE=1
+* 一次扫多个稳态工况：给上一行行首加 *，去掉下一行行首的 *
+* .step param CASE list 1 2 3 4
+
+.param Vin=table(CASE,1,18,2,24,3,32,4,32,5,18,6,32,7,32,8,24,9,24)
+.param Iout=table(CASE,1,5,2,5,3,5,4,0.5,5,5,6,5,7,5,8,2.5,9,1)
+.param Cold=table(CASE,1,0,4,0,5,1,6,1,7,0,9,0)       ; 1 = 从零启动；0 = 从稳态附近开始
+.param Tstop=table(CASE,1,5m,3,5m,4,10m,5,15m,6,15m,7,30m,8,8m,9,10m)
+.param Tms=Tstop-1m                                    ; 稳态测量窗口 = 最后 1ms
+
+* ===================== 2. 功率级参数 =====================
+.param Vo=12
+.param Lp=14u Nps=1.6 Ls=Lp/(Nps*Nps)  ; 8:5:5，副边和辅助匝数相同
+.param Lk=0.21u                        ; 原边漏感：目标 0.21u(1.5%)，拒收线 0.28u(2%)
+.param Rcl=620 Ccl=220n                ; RCD 钳位
+.param Rcs=75m                         ; 4 x 0.3R 并联
+.param Co=1410u ESRo=4m                ; 3 x 470uF 聚合物
+.param fsw=100.6k Tsw=1/fsw
+* 漏感扫描（和 CASE=1 或 3 一起用）
+* .step param Lk list 0.10u 0.21u 0.28u
+
+* ===================== 3. 输入、变压器、MOS、钳位 =====================
+* 输入滤波器不在这里（见《60W反激_保护与输入滤波设计.md》），用理想源
+Vbus vin 0 {Vin}
+Rpri vin p1 13m                        ; 原边铜阻 + 走线
+Lkp  p1  p2 {Lk}
+Lpri p2  drain {Lp}
+Lsec 0   sw   {Ls} Rser=7m
+Laux 0   auxa {Ls} Rser=0.3
+Kt   Lpri Lsec Laux 1
+* 同名端：Lpri 的 p2 端、Lsec 和 Laux 的 0 端同名 => MOS 导通时副边整流管截止
+M1   drain gate srcs srcs MOS100V
+Rcsr srcs 0 {Rcs}
+Dcl  drain clp DCLAMP
+Rclr clp vin {Rcl}
+Cclc clp vin {Ccl} Rser=20m IC={if(Cold,0,42)}
+* 副边整流；Rsn/Csn 是板上 DNP 的吸收位，这里保留只为抑制数值振铃
+Dsec sw vout DSCH
+Rsn  sw  snb 47
+Csn  snb vout 220p
+Cout vout 0 {Co} Rser={ESRo} IC={if(Cold,0,Vo+0.05)}
+
+* ===================== 4. 负载、阶跃、短路 =====================
+* 恒流负载：0.5V 以下自动退出；带恒流负载启动比电阻负载更苛刻
+Vstp stp 0 PULSE(0 1 3m 5u 5u 2.5m 1)
+Bset iset 0 V={Iout}+{if(CASE==8,2.5,0)}*V(stp)
+Bload vout 0 I=V(iset)*tanh(max(V(vout),0)/0.5)
+Vshc shc 0 PULSE(0 {if(CASE==7,1,0)} 1m 1u 1u 1 2)
+Sshort vout 0 shc 0 SSHORT
+.model SSHORT SW(Ron=10m Roff=1Meg Vt=0.5 Vh=0.1)
+
+* ===================== 5. VDD：启动电阻 + 辅助绕组 + UVLO =====================
+.param Kh=if(CASE==7,10,1)   ; 只在 CASE 7 把 Cvdd、Css、Cref 同比缩小 10 倍：打嗝占空比和平均值不变，时间轴读数 x10 才是真实时间
+.param Rst=22k Cvdd=150u/Kh
+Rstart vin vdd {Rst}
+Daux auxa auxr DAUX
+Rvdd auxr vdd 10                       ; 限制漏感尖峰对 VDD 充电
+Cvdd vdd 0 {Cvdd} Rser=0.1 IC={if(Cold,8.5,11.6)}
+Dz   0 vdd DZ18
+* UVLO：8.4V 开、7.6V 关（UCC28C43 典型值）
+Auv  vdd 0 0 0 0 0 runa 0 SCHMITT Vt=8.0 Vh=0.4 td=1u
+Vini ini 0 PULSE(1 0 5u 10n 10n 1 2)     ; 前 5us 强制“已启动”，避免 td 期间误放电 CSS
+Arun runa ini 0 0 0 0 run 0 OR
+* 芯片耗电：未启动 50uA；启动后 2.3mA + 栅极电荷 37nC*fsw + VREF 对外供电
+Bidd vdd 0 I=if(V(run)>0.5, 2.3m+37n*{fsw}, 50u)*tanh(max(V(vdd),0)/0.2)
+Bref vdd vref I=if(V(run)>0.5, limit((5-V(vref))/0.5,0,45m), 0)   ; 手册 VREF 短路电流典型 45mA，电流取自 VDD
+Rvrl vref 0 10k                       ; RT、欠压分压、射随下拉等 VREF 负载的合计
+Cref vref 0 {1u/Kh} Rser=10m IC={if(Cold,0,5)}
+
+* ===================== 6. UCC28C43 行为模型 =====================
+* COMP 减 1.15V 再除 3，上限 1V，和 CS 比较；延时 35ns；最大占空比 96%
+Vclk clk 0 PULSE(0 1 0 5n 5n 60n {Tsw})
+Vdmx dmx 0 PULSE(0 1 {0.96*Tsw} 5n 5n 60n {Tsw})
+Bvth vth 0 V=limit((V(comp)-1.15)/3,0,1)
+Acmp cs vth 0 0 0 nocmp cmp 0 SCHMITT Vt=0 Vh=0.5m td=35n
+Aset clk nocmp run 0 0 0 set 0 AND
+Aoff run 0 0 0 0 norun 0 0 BUF
+Arst cmp dmx norun 0 0 0 rst 0 OR
+Alat set rst 0 0 0 0 q 0 SRFLOP
+Bdrv gdrv 0 V=V(q)*min(V(vdd),13)
+Rg   gdrv gate 18                      ; 驱动内阻约 8R + 外接 Rg 10R
+Rgs  gate srcs 10k
+* CS 网络：RCSF 1k / CCSF 220p（前沿消隐）、RRAMP 2.7k / CRAMP 4.7n（斜坡）、RP 33k（偏置）
+Rcsf srcs cs 1k
+Ccsf cs 0 220p
+Rp   vref cs 33k
+Vrmp rmp 0 PULSE(0 1.9 0 {0.96*Tsw} {0.04*Tsw-2n} 1n {Tsw})   ; RT/CT 锯齿经射随后的等效源
+Crmp rmp rmpx 4.7n
+Rrmp rmpx cs 2.7k
+* COMP：上拉 1k，芯片内部误差放大器灌 1mA，Cp 1n
+Rpu  vref comp 1k
+Biea vref comp I=1m*limit(V(vref,comp)/0.5,0,1)
+Cpc  comp 0 1n IC={if(Cold,0,if(CASE==4,2.2,3.5))}
+
+* ===================== 7. 软启动（PNP 钳 COMP） =====================
+.param Rss=33k Css=100n/Kh
+Rssr vref ss {Rss}
+Rssd ss 0 330k                        ; 板上定为 62k（短路峰值更低）；说明文档第 8 节的数据用 330k，复现时别改
+Cssc ss 0 {Css} IC={if(Cold,0,4.5)}
+Dss  ss vref DSIG                      ; VREF 掉电时给 Css 放电，保证下次仍是软启动
+Qss  0 ss comp QPNP
+
+* ===================== 8. 副边反馈：TL431 + PC817（同 AC 网表） =====================
+.param CTR=1.5 Copto=10n*CTR/1.5
+Rled vout an 300
+Rbias an k 1k
+Rup  vout ref 9.53k
+Rlo  ref 0 2.49k
+Cz   k ref 47n IC={if(Cold,0,7.6)}
+XU1  k ref 0 TL431_AC
+XU2  an k optoc 0 PC817_AC params: CTR={CTR} Copto={Copto}
+Sfb  optoc comp fbk 0 SFB              ; CASE 9 在 2ms 时断开主光耦
+Vfbk fbk 0 PULSE(1 {if(CASE==9,0,1)} 2m 1u 1u 1 2)
+.model SFB SW(Ron=1 Roff=100Meg Vt=0.5 Vh=0.1)
+
+* ===================== 9. 独立 OVP：13V 稳压管 + 第二颗光耦，拉低 SS =====================
+Rov  vout ova 220
+Rovb ova ovk 4.7k                      ; 旁路稳压管膝点前的漏电，防止误触发
+XU3  ova ovk ss 0 PC817_AC params: CTR=1.5 Copto=10n
+Dov  0 ovk DZ13
+
+* ===================== 10. 器件行为模型 =====================
+* MOS：按 IPA083N10N5 的量级拟合（热态约 11mR，Qg 约 37nC）
+.model MOS100V VDMOS(Rg=1.2 Rd=7m Rs=1.5m Vto=3.4 Kp=90 Cgdmax=1n Cgdmin=15p A=0.6 Cgs=2n Cjo=1.6n M=0.5 VJ=0.7 Is=1p Rb=5m BV=110 Ibv=1m)
+.model DCLAMP D(Is=1n N=1.6 Rs=50m Cjo=60p BV=200)
+.model DSCH D(Is=0.55u N=1.1 Rs=12m Cjo=900p M=0.5 VJ=0.5 BV=70)
+.model DAUX D(Is=1n N=1.7 Rs=0.3 Cjo=15p BV=100)
+.model DSIG D(Is=5n N=1.8 Rs=0.6 Cjo=2p)
+.model DZ18 D(Is=1f BV=18 Ibv=5m Rs=5)
+.model DZ13 D(Is=1f BV=13 Ibv=5m Rs=15)
+.model QPNP PNP(Is=20f Bf=150 Rb=20 Rc=0.5 Cje=10p Cjc=5p)
+.subckt TL431_AC K R A
+Iref R A 2u
+Bx  0 x I=limit(V(R,A)-2.495,-0.5,0.5)*200m
+Rx  x 0 1k
+Cx  x 0 32n
+Bk  K A I=0.4m*tanh(V(K,A)/0.5) + 1m*ln(1+exp(limit(V(x)/0.1,-60,60)))*tanh(max(V(K,A)-1.8,0)/0.5)
+.ends TL431_AC
+.subckt PC817_AC A K C E params: CTR=1.5 Copto=10n
+Dled A m DLED817
+Vs   m K 0
+Bc   C E I=CTR*I(Vs)*tanh(V(C,E)/0.2)
+Cce  C E {Copto}
+Rce  C E 200k
+.model DLED817 D(Is=4.4e-13 N=2)
+.ends PC817_AC
+
+* ===================== 11. 仿真命令（初值写在各电容的 IC= 里） =====================
+.tran 0 {Tstop+2u} 0 {if(CASE==7,60n,25n)} uic
+.options method=gear reltol=0.003 gmin=1e-10 cshunt=1e-15
+.save V(drain) V(vout) V(vdd) V(comp) V(ss) V(cs) V(vth) V(gate) V(sw) V(clp) V(vin) V(run) V(k) V(srcs) I(Lpri) I(Lkp) I(Lsec) I(Rcsr) I(Dsec) I(Cout) I(Vbus) I(Rclr) Id(M1) I(Bload) I(Rstart) V(iset)
+
+* 稳态（CASE 1-4 看这些；窗口为最后 1ms）
+.meas TRAN Vds_max   MAX V(drain) FROM Tms TO Tstop
+.meas TRAN Ipk_pri   MAX I(Lkp)   FROM Tms TO Tstop
+.meas TRAN Irms_pri  RMS I(Lkp)   FROM Tms TO Tstop
+.meas TRAN Ipk_sec   MAX I(Dsec)  FROM Tms TO Tstop
+.meas TRAN Irms_sec  RMS I(Dsec)  FROM Tms TO Tstop
+.meas TRAN Irms_Co   RMS I(Cout)  FROM Tms TO Tstop
+.meas TRAN Vclamp    AVG V(clp)-V(vin) FROM Tms TO Tstop
+.meas TRAN P_clamp   AVG (V(clp)-V(vin))**2/{Rcl} FROM Tms TO Tstop
+.meas TRAN P_Rcs     AVG I(Rcsr)**2*{Rcs} FROM Tms TO Tstop
+.meas TRAN P_diode   AVG (V(sw)-V(vout))*I(Dsec) FROM Tms TO Tstop
+.meas TRAN P_mos     AVG (V(drain)-V(srcs))*Id(M1) FROM Tms TO Tstop
+.meas TRAN Pin       AVG -V(vin)*I(Vbus) FROM Tms TO Tstop
+.meas TRAN Pout      AVG V(vout)*I(Bload) FROM Tms TO Tstop
+.meas TRAN Eff       PARAM Pout/Pin
+.meas TRAN Vo_avg    AVG V(vout)  FROM Tms TO Tstop
+.meas TRAN Vo_pp     PP  V(vout)  FROM Tms TO Tstop
+.meas TRAN Comp_avg  AVG V(comp)  FROM Tms TO Tstop
+.meas TRAN Vdd_avg   AVG V(vdd)   FROM Tms TO Tstop
+* 全程（CASE 5-9 看这些）
+.meas TRAN Vds_all   MAX V(drain)
+.meas TRAN Ipk_all   MAX I(Lkp)
+.meas TRAN Vo_max    MAX V(vout)
+.meas TRAN Vdd_min   MIN V(vdd) FROM 10u
+.meas TRAN t_90      WHEN V(vout)=10.8 RISE=1 TD=10u
+.meas TRAN Vo_dip    MIN V(vout) FROM 2.9m TO 5.4m
+.meas TRAN Vo_os     MAX V(vout) FROM 5.4m TO Tstop
+* 短路（CASE 7）：首次事件与后续打嗝周期；其他工况里这几行显示 FAIL 属正常
+.meas TRAN t_off1    WHEN V(run)=0.5 FALL=1 TD=1m
+.meas TRAN t_on2     WHEN V(run)=0.5 RISE=1 TD=1m
+.meas TRAN t_off2    WHEN V(run)=0.5 FALL=2 TD=1m
+.meas TRAN D_hic     PARAM (t_off2-t_on2)/(t_off2-t_off1)
+.meas TRAN Isc_first AVG I(Dsec) FROM 1.1m TO t_off1
+.meas TRAN Iin_first AVG -I(Vbus) FROM 1.1m TO t_off1
+.meas TRAN Pd_first  AVG (V(sw)-V(vout))*I(Dsec) FROM 1.1m TO t_off1
+.meas TRAN Isc_hic   AVG I(Dsec) FROM t_off1 TO t_off2
+.meas TRAN Iin_hic   AVG -I(Vbus) FROM t_off1 TO t_off2
+.meas TRAN Pd_hic    AVG (V(sw)-V(vout))*I(Dsec) FROM t_off1 TO t_off2
+
+* ===================== 【看图】 =====================
+* 1) 稳态（CASE 1-4）：放大到最后 3 个周期
+*    V(drain)            关断尖峰 < 100V；32V 满载约 68V，漏感换 0.28u 约 72V
+*    I(Lpri) 和 I(Lsec)  原边上升斜率 = Vin/Lp；关断瞬间电流转到副边，折算 1.6 倍
+*    V(cs) 和 V(vth)     cs 碰到 vth 时本周期关断；18V 满载 D>0.5，要看到每个周期一样宽（没有次谐波）
+* 2) 启动（CASE 5/6）：V(vout)、V(ss)、V(comp)、V(vdd)
+*    vout 过冲 < 13V；vdd 的谷值必须高于 7.6V，否则会反复重启
+* 3) 短路（CASE 7）：V(vdd)、V(run)、V(vout)、I(Dsec)、I(Lpri)
+*    时间轴缩小了 10 倍；先看 vdd 从 11.7V 掉到 7.6V 停机，再看充到 8.4V 重启
+*    注意 I(Lpri) 峰值会高过单周期限流点：CS 滤波让最小导通时间降不下去，输出又几乎不放电
+* 4) 负载阶跃（CASE 8）：V(vout)、I(Bload)、V(comp)
+* 5) 独立过压（CASE 9）：V(vout)、V(ss)、V(comp)；2ms 时主光耦断开，vout 应停在 14.6V 以下
+* 效率读数偏高：没有算磁芯、绕组交流损耗、开关损耗和输入滤波器损耗，不能当作实测效率
+.end

@@ -1,0 +1,10 @@
+﻿__pycache__/
+*.pyc
+*.raw
+*.op.raw
+*.log
+*.db
+*.exe
+*.tmp
+.DS_Store
+Thumbs.db

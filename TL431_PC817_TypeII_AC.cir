@@ -1,0 +1,128 @@
+* TL431_PC817_TypeII_AC.cir
+* 用途：60W 低压反激（18-32V -> 12V/5A，UCC28C43/UC3843）TL431 + PC817 隔离反馈的环路 AC 扫频
+* 用法：拖进 LTspice -> Run -> 按文末【看图】加曲线；Ctrl+L 看 fc / PM / GM 和直流工作点
+* 模型全部写在本文件里，不需要任何外部库
+* 功率级参数取自《60W低压反激_10步计算与变压器绕制表.md》；计算表改了，这里要同步改
+* 光耦寄生参数是假设值，以你买到的型号手册为准
+
+* ===================== 1. 功率级参数 =====================
+.param Vin=18            ; 输入电压，18V 满载时右半平面零点最低
+.param Iout=5            ; 负载电流
+.param Vo=12  Vf=0.55    ; 输出电压、整流管压降
+.param Von=0.5           ; 原边通路压降（MOS + Rcs）
+.param Npri_sec=1.6      ; 匝比 Np/Ns = 8:5
+.param Lp=14u            ; 原边励磁电感
+.param fsw=100k          ; 开关频率
+.param Rcs=75m           ; CS 采样电阻（4 x 0.3R 并联）
+.param Co=1410u ESRo=4m  ; 输出电容 3 x 470uF 聚合物，总 ESR 4mR
+
+* ===================== 2. 控制芯片与 CS 网络 =====================
+.param Voff=1.15         ; COMP 到 CS 的偏置：UCC28C43 约 1.15V；UC3843 改 1.4V
+.param Acs=3             ; COMP 到 CS 的分压比
+.param Iea=1m            ; FB 接地时内部误差放大器灌入 COMP 的电流（查手册 COMP source current）；UC3843 约 0.8m
+* 下面三个是计算表第 6 步 CS 网络（RCSF 1k / RRAMP 2.7k / RP 33k）在 18V 满载处的等效值
+.param Kcs=0.851         ; Rcs 信号到 CS 脚的等效增益
+.param Vbcs=-0.138       ; CS 脚等效直流偏置（RP 偏置减去隔直后斜坡的平均值）
+.param Ma=52.3k/Rcs/Kcs  ; 斜坡补偿 52.3mV/us 折算到原边电流，单位 A/s
+
+* ===================== 3. 反馈网络参数（要调的就是这些） =====================
+.param Rpu=1k            ; VREF(5V) 到 COMP 的上拉电阻
+.param Rled=300          ; LED 串联电阻，决定中频增益
+.param Rbias=1k          ; 并在 LED 两端，保证 TL431 至少约 1mA
+.param Rup=9.53k Rlo=2.49k ; 输出分压
+.param Cz=47n            ; TL431 阴极到 REF 的电容，决定零点
+.param Cp=1n             ; COMP 对地电容，和光耦寄生电容一起决定极点
+
+* ===================== 4. 光耦参数 =====================
+.param CTR=1.5           ; 实际工作电流下的 CTR，不是手册 5mA 标称值
+.param Copto=10n*CTR/1.5 ; 光耦等效输出电容（假设值，随 CTR 增大）
+
+* ===================== 5. 平均模型功率级（CCM，峰值电流模式） =====================
+* 控制律对应 FPE 第 18 章：<iL> = Ic - Ma*d*Ts - m1*d^2*Ts/2 - m2*(1-d)^2*Ts/2
+Vin_src vin 0 {Vin}
+Bic  ic  0 V=((V(comp)-Voff)/Acs-Vbcs)/(Rcs*Kcs)
+* 由上式解出占空比 d（一元二次方程求根）：a*d^2 + b*d + c = 0
+Bm1  m1  0 V=(V(vin)-Von)/Lp/1Meg
+Bm2  m2  0 V=(V(vout)+Vf)*Npri_sec/Lp/1Meg
+Bqa  qa  0 V=(V(m1)+V(m2))*1Meg/(2*fsw)
+Bqb  qb  0 V=(Ma-V(m2)*1Meg)/fsw
+Bqc  qc  0 V=V(m2)*1Meg/(2*fsw)-(V(ic)-I(Vil))
+Bd   d   0 V=limit((-V(qb)+sqrt(max(V(qb)**2-4*V(qa)*V(qc),1u)))/(2*V(qa)),0.02,0.95)
+Bvl  lx  0 V=V(d)*(V(vin)-Von)-(1-V(d))*Npri_sec*(V(vout)+Vf)
+Lmag lx  lb {Lp} Rser=20m
+Vil  lb  0 0
+Bsec 0 vout I=(1-V(d))*Npri_sec*I(Vil)
+Resr vout cx {ESRo}
+Cout cx  0  {Co}
+Rload vout 0 {Vo/Iout}
+
+* ===================== 6. AC 注入源 =====================
+* 必须串在“R_LED 和分压电阻分叉之前”，这样快、慢两条通路都被断开
+Vinj vsns vout DC 0 AC 1
+
+* ===================== 7. 副边反馈：TL431 + LED =====================
+* Vlink = 快通路的供电连接。断快通路实验：给 Vlink 行首加 *，再去掉 Vzfast 行首的 *
+Vlink vled vsns 0
+* Vzfast vled 0 12
+Rled vled an {Rled}
+Rbias an  k  {Rbias}
+Rup  vsns ref {Rup}
+Rlo  ref 0 {Rlo}
+Cz   k ref {Cz}
+XU1  k ref 0 TL431_AC
+
+* ===================== 8. 光耦 + 原边 COMP =====================
+XU2  an k comp 0 PC817_AC params: CTR={CTR} Copto={Copto}
+Vref vref 0 5
+Rpu  vref comp {Rpu}
+Iea  vref comp {Iea}
+Cp   comp 0 {Cp}
+
+* ===================== 9. 器件行为模型 =====================
+* TL431：基准 2.495V、约 0.4mA 静态电流、跨导随阴极电流减小而下降（阴极电流不足时增益会塌）
+.subckt TL431_AC K R A
+Iref R A 2u
+Bx  0 x I=(V(R,A)-2.495)*200m
+Rx  x 0 1k
+Cx  x 0 32n
+Bk  K A I=0.4m*tanh(V(K,A)/0.5) + 1m*ln(1+exp(limit(V(x)/0.1,-60,60)))*tanh(V(K,A)/0.5)
+.ends TL431_AC
+
+* PC817：LED + 电流控制电流源 + 等效输出电容；CTR 和 Copto 由外部传入
+.subckt PC817_AC A K C E params: CTR=1.5 Copto=10n
+Dled A m DLED817
+Vs   m K 0
+Bc   C E I=CTR*I(Vs)*tanh(V(C,E)/0.2)
+Cce  C E {Copto}
+Rce  C E 200k
+.model DLED817 D(Is=4.4e-13 N=2)
+.ends PC817_AC
+
+* ===================== 10. 仿真命令 =====================
+.ac dec 100 10 100k
+
+* 参数扫描：一次只启用一行（去掉行首 *）
+* .step param CTR list 0.8 1.5 3 6
+* .step param Vin list 18 24 32
+* .step param Iout list 2.5 5
+* .step param Rled list 200 300 450
+
+* 直流工作点初值提示，只帮助收敛，不改变结果
+.nodeset V(vout)={Vo} V(cx)={Vo} V(vsns)={Vo} V(vled)={Vo} V(an)=11.2 V(k)=10 V(ref)=2.495
+.nodeset V(comp)=3.7 V(ic)=10 V(d)=0.5 V(vref)=5 V(vin)={Vin}
+
+.options gmin=1e-12 meascplxfmt=cartesian
+
+* V(vout)/V(vsns) 已含负反馈的负号，所以它在穿越点的相位读数就是相位裕度 PM
+.meas AC fc  WHEN mag(V(vout)/V(vsns))=1 FALL=1
+.meas AC PM  FIND ph(V(vout)/V(vsns)) WHEN mag(V(vout)/V(vsns))=1 FALL=1
+.meas AC f180 WHEN ph(V(vout)/V(vsns))=0 FALL=1
+.meas AC GM  FIND -db(V(vout)/V(vsns)) WHEN ph(V(vout)/V(vsns))=0 FALL=1
+
+* ===================== 【看图】在波形窗 Add Trace 粘贴 =====================
+* 环路增益（相位在 0dB 处的读数 = PM）：   V(vout)/V(vsns)
+* 功率级 COMP->Vout：                      V(vout)/V(comp)
+* 补偿器 Vout->COMP（含负号）：            V(comp)/V(vsns)
+* 快通路 / 慢通路 / 合成（都归一到 Vout）： V(vled)/V(vsns)    -V(k)/V(vsns)    (V(vled)-V(k))/V(vsns)
+
+.end
